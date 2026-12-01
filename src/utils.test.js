@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calcOtPay, computeShiftCompletionUpdate, wipKey, computeShiftPay, computeOperatorDayPay, orderDueState, applyDispatchToOrder, maintenanceDueDate, maintenanceDueState, aggregateDailyOutput, aggregateMachineEff, aggregateOperatorPerf, aggregateDefects, aggregateBreakdowns, aggregateMaintCost, aggregateFoundryScore, daysInMonth, finishedOnHand, bomLineAvailable, maxBuildable, computeAssemblyShiftUpdate, assemblyWipKey, operatorAssignments, attentionSummary, paidSundays, attendanceDaysInMonth, workedDaysInMonth, adjustmentTotalsForMonth, productionOtHoursForMonth, manualOtHoursForMonth, salarySheetDue, buildSalarySheetCsv, monthLabel, isActiveEmployee, employedDuring, wipInProcess, buildProductionPlan } from './utils.js';
+import { calcOtPay, computeShiftCompletionUpdate, wipKey, computeShiftPay, computeOperatorDayPay, orderDueState, applyDispatchToOrder, maintenanceDueDate, maintenanceDueState, aggregateDailyOutput, aggregateMachineEff, aggregateOperatorPerf, aggregateDefects, aggregateBreakdowns, aggregateMaintCost, aggregateFoundryScore, daysInMonth, finishedOnHand, bomLineAvailable, maxBuildable, computeAssemblyShiftUpdate, assemblyWipKey, operatorAssignments, attentionSummary, paidSundays, attendanceDaysInMonth, workedDaysInMonth, adjustmentTotalsForMonth, productionOtHoursForMonth, manualOtHoursForMonth, salarySheetDue, buildSalarySheetCsv, monthLabel, isActiveEmployee, employedDuring, wipInProcess, buildProductionPlan, buildCapacityPlan } from './utils.js';
 
 describe('calcOtPay', () => {
   it('returns zero when produced is at or below target', () => {
@@ -1544,5 +1544,106 @@ describe('buildProductionPlan', () => {
     ];
     const plan = buildProductionPlan({ castingTypes: [ct()], orders, wip: {}, today: '2026-08-18' });
     expect(plan.castings).toHaveLength(0);
+  });
+});
+
+describe('buildCapacityPlan', () => {
+  // A casting type whose route runs the given nodes in order (all fixed steps).
+  const ct = (id, name, nodes) => ({
+    id, name, unit: 'pcs', rawBalance: 0, lowThreshold: 0, nodes,
+    routes: [{ routeId: 1, name: 'R', steps: nodes.map(n => ({ type: 'fixed', nodeId: n.nodeId })), sideTracks: [] }],
+  });
+
+  it('single manual operation: machines × target × 1 shift × working days', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [{ nodeId: 1, name: 'Turn', machineType: 'lathe', target: 10 }])],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }, { id: 'L2', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBe(520); // 2 lathes × 10/shift × 1 shift × 26
+    expect(plan.items[0].perDay).toBe(20);
+    expect(plan.items[0].bottleneck.machineType).toBe('lathe');
+  });
+
+  it('cnc/vmc machines count as two shifts a day', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [{ nodeId: 1, name: 'Mill', machineType: 'cnc', target: 10 }])],
+      machines: [{ id: 'C1', type: 'cnc', shift: 'cnc_vmc' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBe(520); // 1 cnc × 10 × 2 shifts × 26
+  });
+
+  it('two operations on the SAME machine type share it (demand adds up)', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [
+        { nodeId: 1, name: 'Rough', machineType: 'lathe', target: 10 },
+        { nodeId: 2, name: 'Finish', machineType: 'lathe', target: 10 },
+      ])],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }, { id: 'L2', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBe(260); // half of 520 — both ops compete for the lathes
+  });
+
+  it('capacity is the slowest machine type (the bottleneck)', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [
+        { nodeId: 1, name: 'Turn', machineType: 'lathe', target: 100 },   // fast
+        { nodeId: 2, name: 'Drill', machineType: 'drilling', target: 10 }, // slow
+      ])],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }, { id: 'D1', type: 'drilling', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBe(260); // drilling: 1 × 10 × 26
+    expect(plan.items[0].bottleneck.machineType).toBe('drilling');
+  });
+
+  it('a machine type with no machines caps the item at 0 and flags it', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [{ nodeId: 1, name: 'Mill', machineType: 'milling', target: 10 }])],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBe(0);
+    expect(plan.items[0].issues.join(' ')).toMatch(/No MILLING machine/);
+  });
+
+  it('an operation with no target leaves capacity unknown (null) with an issue', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [ct(1, 'A', [{ nodeId: 1, name: 'Turn', machineType: 'lathe', target: 0 }])],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBeNull();
+    expect(plan.items[0].issues.join(' ')).toMatch(/no units\/shift target/);
+  });
+
+  it('working days scale the result linearly', () => {
+    const base = { castingTypes: [ct(1, 'A', [{ nodeId: 1, name: 'Turn', machineType: 'lathe', target: 10 }])], machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }] };
+    expect(buildCapacityPlan({ ...base, workingDays: 26 }).items[0].monthlyCapacity).toBe(260);
+    expect(buildCapacityPlan({ ...base, workingDays: 30 }).items[0].monthlyCapacity).toBe(300);
+  });
+
+  it('flags machine types shared across more than one casting type', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [
+        ct(1, 'A', [{ nodeId: 1, name: 'Turn', machineType: 'lathe', target: 10 }]),
+        ct(2, 'B', [{ nodeId: 1, name: 'Turn', machineType: 'lathe', target: 20 }]),
+      ],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.shared).toContainEqual({ machineType: 'lathe', count: 2 });
+  });
+
+  it('no route set up → capacity null with a setup issue', () => {
+    const plan = buildCapacityPlan({
+      castingTypes: [{ id: 1, name: 'A', unit: 'pcs', nodes: [], routes: [] }],
+      machines: [{ id: 'L1', type: 'lathe', shift: 'manual' }],
+      workingDays: 26,
+    });
+    expect(plan.items[0].monthlyCapacity).toBeNull();
+    expect(plan.items[0].issues.join(' ')).toMatch(/No route/);
   });
 });

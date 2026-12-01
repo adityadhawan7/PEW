@@ -53,6 +53,7 @@ export default function Topbar({
     ]},
     {id:'insights',label:'Insights',items:[
       {label:'Planning',active:view==='planning',onClick:goView('planning')},
+      {label:'Capacity',active:view==='capacity',onClick:goView('capacity')},
       {label:'Analytics',active:view==='analytics',onClick:goView('analytics')},
       {label:'↓ Download report',onClick:act(setShowDownload)},
     ]},

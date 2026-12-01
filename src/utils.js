@@ -343,6 +343,51 @@ export function buildProductionPlan({castingTypes=[],assemblyModels=[],purchased
   return {castings,assemblies,toOrder,lowRawNoOrders,capacity};
 }
 
+// ── Monthly capacity ───────────────────────────────────────
+// Standalone monthly capacity per casting type: the most finished pieces you could make in a month
+// if you ran ONLY that item. Every finished piece passes through each operation in the route, and
+// each operation o consumes 1/target_o machine-shifts of its machine type. A machine type t offers
+// C_t = (machines of type t × shifts/day) × workingDays machine-shifts/month — so the pieces that
+// type can support is C_t ÷ Σ(1/target_o over the route's ops on t), and the casting type's capacity
+// is the MIN across its machine types (the bottleneck). cnc/vmc machines run 2 shifts/day, manual
+// stations 1. This is an UPPER BOUND per item — items share machines, so every item's max can't be
+// hit at once (see `shared`). Uses the casting type's first route; perfect yield (scrap not netted).
+export function buildCapacityPlan({castingTypes=[],machines=[],workingDays=26}){
+  const wd=Math.max(0,Number(workingDays)||0);
+  const shiftsOf=m=>m.shift==='cnc_vmc'?2:1;
+  const msPerDay={}, countByType={};
+  for(const m of (machines||[])){ if(!m||!m.type) continue; msPerDay[m.type]=(msPerDay[m.type]||0)+shiftsOf(m); countByType[m.type]=(countByType[m.type]||0)+1; }
+  const typeUsers={}; // machineType -> Set of casting-type ids (contention heads-up)
+  const items=(castingTypes||[]).map(ct=>{
+    const route=(ct.routes||[])[0];
+    const ops=(route?routeNodeIds(route):[]).map(id=>(ct.nodes||[]).find(n=>Number(n.nodeId)===Number(id))).filter(Boolean);
+    if(!route||!ops.length) return {id:ct.id,name:ct.name,unit:ct.unit,monthlyCapacity:null,perDay:null,bottleneck:null,constraints:[],issues:['No route/operations set up yet — define them in Production jobs.']};
+    const demand={}, opsByType={}, usedTypes=new Set(), issues=[];
+    for(const op of ops){
+      const t=op.machineType||'?'; usedTypes.add(t);
+      (opsByType[t]=opsByType[t]||[]).push(op.name||`#${op.nodeId}`);
+      const tgt=Number(op.target)||0;
+      if(tgt<=0){ issues.push(`"${op.name}" has no units/shift target — set it in Production jobs.`); demand[t]=Infinity; }
+      else demand[t]=(demand[t]||0)+1/tgt;
+    }
+    usedTypes.forEach(t=>{ (typeUsers[t]=typeUsers[t]||new Set()).add(ct.id); });
+    const constraints=[...usedTypes].map(t=>{
+      const msd=msPerDay[t]||0, d=demand[t];
+      if(msd===0) issues.push(`No ${t.toUpperCase()} machine — needed for ${opsByType[t].join(', ')}.`);
+      return {machineType:t,machineCount:countByType[t]||0,shiftsPerMachine:countByType[t]?Math.round(msPerDay[t]/countByType[t]):0,ops:opsByType[t],
+        maxForType: d===Infinity?null: msd===0?0: Math.floor((msd*wd)/d)};
+    }).sort((a,b)=>(a.maxForType==null?Infinity:a.maxForType)-(b.maxForType==null?Infinity:b.maxForType));
+    const anyNull=constraints.some(c=>c.maxForType==null);
+    const monthlyCapacity=anyNull?null:(constraints.length?constraints[0].maxForType:0);
+    return {id:ct.id,name:ct.name,unit:ct.unit,monthlyCapacity,
+      perDay: monthlyCapacity==null||wd===0?null:Math.round(monthlyCapacity/wd),
+      bottleneck: constraints[0]||null, constraints, issues};
+  });
+  const shared=Object.entries(typeUsers).filter(([,s])=>s.size>1).map(([t,s])=>({machineType:t,count:s.size})).sort((a,b)=>b.count-a.count);
+  return {workingDays:wd,items,shared,
+    machineTypes:Object.keys(msPerDay).map(t=>({machineType:t,machineCount:countByType[t],machineShiftsPerDay:msPerDay[t]}))};
+}
+
 // ── Monthly salary sheet ───────────────────────────────────
 // Generates the owner's hand-built Google Sheet payroll format as a CSV whose cells carry LIVE
 // formulas — Google Sheets' importer converts "=IF(...)" strings into real formulas, so the
